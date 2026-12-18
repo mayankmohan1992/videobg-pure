@@ -142,8 +142,6 @@ optional = true
 [target.'cfg(any(windows, all(unix, not(target_os = "emscripten"), not(target_os = "ios"), not(target_os = "macos"))))'.dependencies.ash]
 version = "0.38.0"
 
-[target.'cfg(any(windows, all(unix, not(target_os = "emscripten"), not(target_os = "ios"), not(target_os = "macos"))))'.dependencies.vk-mem]
-version = "0.4.0"
 
 [lints.clippy]
 enum_variant_names = "allow"

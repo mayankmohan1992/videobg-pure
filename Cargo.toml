@@ -9,6 +9,18 @@ license = "MIT"
 anyhow = "1"
 log = "0.4"
 env_logger = "0.11"
+serde_json = "1"
+
+# Pure-Rust HTTP client + rustls TLS for HTTP Range streaming.
+# Pinned to 3.5.x: its `rustls` feature uses the small ring provider
+# (3.6+ pulls aws-lc-rs, a large C/CMake crypto build).
+ureq = { version = "=3.5.1", default-features = false, features = ["rustls"] }
+
+# Pure-Rust audio container demux + AAC decoder.
+symphonia = { version = "0.6", default-features = false, features = ["aac", "isomp4"] }
+
+# ALSA output (talks to PipeWire's ALSA plugin on this system).
+alsa = "0.11"
 
 # Pure-Rust Wayland client + the protocol extensions nvpaper needs:
 #  - zwlr_layer_shell_v1  (background wallpaper surface)
@@ -32,17 +44,16 @@ matroska-demuxer = "0.7"
 
 # Hardware H.264 decode via Vulkan Video. This is a LOCAL FORK of the
 # published gpu-video 0.4.0: it adds a zero-copy DMA-BUF export path that
-# upstream lacks — new src/vulkan_decoder/dmabuf.rs plus wiring in
-# adapter.rs / device.rs / vulkan_decoder.rs / vulkan_video.rs (~200 added
-# lines). nvpaper uses the fork-only APIs DmabufDecoder / DmabufExportConfig
-# / DmabufFrame / create_dmabuf_decoder_h264, so a plain crates.io build will
-# NOT compile. The fork source lives in vendor/gpu-video and is substituted
-# via [patch.crates-io] at the bottom of this file. default-features=false
-# drops wgpu — we only use the raw Vulkan path.
+# upstream lacks (src/vulkan_decoder/dmabuf.rs, pooled exportable NV12 images)
+# and replaces the C++ vk-mem allocator with a pure-Rust Vulkan allocator
+# (src/wrappers/mem.rs), so no C++ toolchain is needed. nvpaper uses the
+# fork-only APIs DmabufDecoder / DmabufExportConfig / DmabufFrame /
+# create_dmabuf_decoder_h264. The fork lives in vendor/gpu-video and is
+# substituted via [patch.crates-io] below. default-features=false drops wgpu.
 gpu-video = { version = "0.4.0", default-features = false }
 
 # poll(2) for the single-threaded event loop (interleave Wayland + paced decode).
-rustix = { version = "1", features = ["event", "time"] }
+rustix = { version = "1", features = ["event", "time", "fs", "mm"] }
 
 # Clean SIGINT/SIGTERM shutdown (release GPU + surfaces on exit).
 signal-hook = "0.3"
@@ -50,6 +61,8 @@ signal-hook = "0.3"
 [profile.release]
 opt-level = 3
 lto = "thin"
+codegen-units = 1
+strip = true
 
 # Substitute crates.io gpu-video 0.4.0 with our vendored fork (adds the
 # DMA-BUF export path described above). Cargo [patch] is a whole-crate source

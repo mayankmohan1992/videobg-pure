@@ -151,16 +151,12 @@ impl VideoSession {
         let allocations = memory_requirements
             .iter()
             .map(|req| {
+                // Mesa returns alignment 0 for video session memory, so each
+                // requirement gets its own dedicated, offset-0 allocation.
                 MemoryAllocation::new(
                     vulkan_ctx.allocator.clone(),
                     &req.memory_requirements,
-                    &vk_mem::AllocationCreateInfo {
-                        usage: vk_mem::MemoryUsage::Unknown,
-                        // Mesa driver returns alignment 0 which means that each allocation must have memory offset set to 0,
-                        // so every allocation must be a separate memory block
-                        flags: vk_mem::AllocationCreateFlags::DEDICATED_MEMORY,
-                        ..Default::default()
-                    },
+                    super::MemoryUsage::DeviceLocal,
                 )
             })
             .collect::<Result<Vec<_>, _>>()?;

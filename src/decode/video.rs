@@ -1,22 +1,24 @@
-//! H.264 → DMA-BUF video source: demux a file, decode each access unit on the
-//! GPU via the vendored Vulkan-Video decoder, and hand out frames as zero-copy
-//! dma-buf images. Loops seamlessly for wallpaper playback.
+//! H.264 video source: demux a file/URL, decode each access unit on the GPU
+//! via the vendored Vulkan-Video decoder, and hand out frames either as
+//! zero-copy NV12 dma-bufs (when the compositor supports them) or as CPU NV12
+//! frames for wl_shm presentation (fallback for compositors that only accept
+//! RGB dma-bufs with vendor modifiers). Loops seamlessly for wallpaper playback.
 
 use std::collections::VecDeque;
 use std::os::fd::{AsFd, BorrowedFd};
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Result};
 use gpu_video::parameters::{DecoderParameters, VulkanDeviceDescriptor};
 use gpu_video::{
-    DmabufDecoder, DmabufExportConfig, DmabufFrame as GvFrame, EncodedInputChunk, VulkanDevice,
-    VulkanInstance,
+    BytesDecoder, DecoderError, DmabufDecoder, DmabufExportConfig, DmabufFrame as GvFrame,
+    EncodedInputChunk, VulkanDevice, VulkanInstance,
 };
 
-use crate::decode::demux::{self, H264Stream};
+use crate::decode::demux::{Demuxer, StreamInfo};
 use crate::frame::{DmabufImage, Plane};
+use crate::net::{Headers, MediaInput};
 
 const VENDOR_NVIDIA: u32 = 0x10DE;
 const VENDOR_AMD: u32 = 0x1002;
@@ -83,13 +85,15 @@ fn rdev_major_minor(rdev: u64) -> (u32, u32) {
     (major, minor)
 }
 
-/// A decoded frame, presentable as a dma-buf. Owns the exported image (frees it
-/// on drop), so the presenter just keeps it alive until `wl_buffer.release`.
-pub struct VideoFrame {
+/// A decoded frame backed by a dma-buf.
+pub struct DmabufVideoFrame {
     inner: GvFrame,
+    #[allow(dead_code)]
+    pts_ns: Option<u64>,
+    generation: u64,
 }
 
-impl DmabufImage for VideoFrame {
+impl DmabufImage for DmabufVideoFrame {
     fn as_fd(&self) -> BorrowedFd<'_> {
         self.inner.fd.as_fd()
     }
@@ -112,25 +116,70 @@ impl DmabufImage for VideoFrame {
             .map(|p| Plane { offset: p.offset as u32, stride: p.row_pitch as u32 })
             .collect()
     }
+    fn generation(&self) -> u64 {
+        self.generation
+    }
+}
+
+/// A decoded NV12 frame downloaded to CPU memory for wl_shm presentation.
+pub struct CpuVideoFrame {
+    pub width: u32,
+    pub height: u32,
+    pub nv12: Vec<u8>,
+    pub generation: u64,
+    #[allow(dead_code)]
+    pub pts_ns: Option<u64>,
+}
+
+/// A decoded frame ready to present.
+pub enum VideoFrame {
+    Dmabuf(DmabufVideoFrame),
+    Cpu(CpuVideoFrame),
+}
+
+impl VideoFrame {
+    pub fn generation(&self) -> u64 {
+        match self {
+            VideoFrame::Dmabuf(f) => f.generation,
+            VideoFrame::Cpu(f) => f.generation,
+        }
+    }
+}
+
+enum DecodePayload {
+    Dmabuf(GvFrame),
+    Cpu { width: u32, height: u32, nv12: Vec<u8> },
+}
+
+enum Decoder {
+    Dmabuf(DmabufDecoder),
+    Cpu(BytesDecoder),
 }
 
 pub struct VideoSource {
     // Kept alive so the device/decoder remain valid.
     _instance: Arc<VulkanInstance>,
-    decoder: DmabufDecoder,
-    stream: H264Stream,
-    pkt: usize,
-    pending: VecDeque<GvFrame>,
+    decoder: Decoder,
+    demuxer: Demuxer,
+    pending: VecDeque<(DecodePayload, Option<u64>)>,
     loop_video: bool,
     /// SPS/PPS are fed to the decoder once; re-feeding them would force an
     /// expensive session-parameter rebuild on every loop.
     params_fed: bool,
+    /// The decoder has been flushed at true EOF.
+    flushed: bool,
     /// Guard against a stream that never produces frames.
     starved: usize,
+    generation: u64,
+    info: StreamInfo,
 
     pub width: u32,
     pub height: u32,
     pub frame_period: Duration,
+    /// Media duration in nanoseconds (0 if unknown).
+    pub duration_ns: u64,
+    /// Local input path whose container may also carry an AAC audio track.
+    pub auto_audio: Option<String>,
     /// DRM render node of the GPU we decode on.
     pub gpu_node: Option<(u32, u32)>,
     /// DRM render node of the GPU the compositor imports/composites on (from
@@ -140,16 +189,20 @@ pub struct VideoSource {
 }
 
 impl VideoSource {
+    #[allow(clippy::too_many_arguments)]
     pub fn open(
-        path: &Path,
+        input: &MediaInput,
+        headers: &Headers,
         decode: GpuPref,
         render: GpuPref,
         compositor_node: Option<(u32, u32)>,
         compositor_modifiers: Vec<u64>,
         force_linear: bool,
         loop_video: bool,
+        generation: u64,
     ) -> Result<VideoSource> {
-        let stream = demux::demux(path)?;
+        let _ = headers;
+        let (info, demuxer) = Demuxer::open(input)?;
 
         let instance =
             VulkanInstance::new().map_err(|e| anyhow!("create Vulkan instance: {e}"))?;
@@ -196,6 +249,9 @@ impl VideoSource {
         // Cross-GPU (or --linear) → LINEAR + host-visible (importable by any GPU).
         let same_gpu = gpu_node.is_some() && gpu_node == render_node;
         let use_tiled = same_gpu && !force_linear;
+        let need_linear = !same_gpu || force_linear;
+        let can_dmabuf = !compositor_modifiers.is_empty()
+            && (!need_linear || compositor_modifiers.contains(&0));
         let export = DmabufExportConfig {
             modifiers: if use_tiled { compositor_modifiers } else { Vec::new() },
             prefer_device_local: use_tiled,
@@ -210,90 +266,192 @@ impl VideoSource {
         let device: Arc<VulkanDevice> = adapter
             .create_device(&VulkanDeviceDescriptor::default())
             .map_err(|e| anyhow!("create Vulkan device: {e}"))?;
-        let decoder = device
-            .create_dmabuf_decoder_h264(DecoderParameters::default(), export)
-            .map_err(|e| {
-                anyhow!("create H.264 Vulkan-Video decoder: {e} (does this GPU support H.264 Vulkan decode?)")
-            })?;
+        let decoder = if can_dmabuf {
+            Decoder::Dmabuf(
+                device
+                    .create_dmabuf_decoder_h264(DecoderParameters::default(), export)
+                    .map_err(|e| {
+                        anyhow!("create H.264 Vulkan-Video decoder: {e} (does this GPU support H.264 Vulkan decode?)")
+                    })?,
+            )
+        } else {
+            log::info!(
+                "compositor advertises no usable NV12 dma-buf modifier; presenting via wl_shm"
+            );
+            Decoder::Cpu(
+                device
+                    .create_bytes_decoder_h264(DecoderParameters::default())
+                    .map_err(|e| {
+                        anyhow!("create H.264 Vulkan-Video decoder (CPU output): {e} (does this GPU support H.264 Vulkan decode?)")
+                    })?,
+            )
+        };
 
-        let frame_period = Duration::from_nanos(stream.frame_duration_ns.max(1));
-        let (width, height) = (stream.width, stream.height);
+        let frame_period = Duration::from_nanos(info.frame_duration_ns.max(1));
+        let (width, height, duration_ns) = (info.width, info.height, info.duration_ns);
+        let auto_audio = match input {
+            MediaInput::Local(path) => Some(path.to_string_lossy().into_owned()),
+            MediaInput::Http(_) => None,
+        };
 
         Ok(VideoSource {
             _instance: instance,
             decoder,
-            stream,
-            pkt: 0,
+            demuxer,
             pending: VecDeque::new(),
             loop_video,
             params_fed: false,
+            flushed: false,
             starved: 0,
+            generation,
             width,
             height,
             frame_period,
+            duration_ns,
+            auto_audio,
+            info: info,
             gpu_node,
             render_node,
             gpu_name,
         })
     }
 
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    fn decode_chunk(
+        &mut self,
+        chunk: EncodedInputChunk<'_>,
+    ) -> std::result::Result<Vec<(DecodePayload, Option<u64>)>, DecoderError> {
+        match &mut self.decoder {
+            Decoder::Dmabuf(d) => Ok(d
+                .decode(chunk)?
+                .into_iter()
+                .map(|of| (DecodePayload::Dmabuf(of.data), of.metadata.pts))
+                .collect()),
+            Decoder::Cpu(d) => Ok(d
+                .decode(chunk)?
+                .into_iter()
+                .map(|of| {
+                    let r = of.data;
+                    (
+                        DecodePayload::Cpu {
+                            width: r.width,
+                            height: r.height,
+                            nv12: r.frame,
+                        },
+                        of.metadata.pts,
+                    )
+                })
+                .collect()),
+        }
+    }
+
+    fn flush_decoder(
+        &mut self,
+    ) -> std::result::Result<Vec<(DecodePayload, Option<u64>)>, DecoderError> {
+        match &mut self.decoder {
+            Decoder::Dmabuf(d) => Ok(d
+                .flush()?
+                .into_iter()
+                .map(|of| (DecodePayload::Dmabuf(of.data), of.metadata.pts))
+                .collect()),
+            Decoder::Cpu(d) => Ok(d
+                .flush()?
+                .into_iter()
+                .map(|of| {
+                    let r = of.data;
+                    (
+                        DecodePayload::Cpu {
+                            width: r.width,
+                            height: r.height,
+                            nv12: r.frame,
+                        },
+                        of.metadata.pts,
+                    )
+                })
+                .collect()),
+        }
+    }
+
     /// Decode and return the next display-order frame, looping at EOF if enabled.
     pub fn next_frame(&mut self) -> Result<Option<VideoFrame>> {
         loop {
-            if let Some(inner) = self.pending.pop_front() {
+            if let Some((payload, pts)) = self.pending.pop_front() {
                 self.starved = 0;
-                return Ok(Some(VideoFrame { inner }));
+                let frame = match payload {
+                    DecodePayload::Dmabuf(inner) => VideoFrame::Dmabuf(DmabufVideoFrame {
+                        inner,
+                        pts_ns: pts,
+                        generation: self.generation,
+                    }),
+                    DecodePayload::Cpu { width, height, nv12 } => VideoFrame::Cpu(CpuVideoFrame {
+                        width,
+                        height,
+                        nv12,
+                        generation: self.generation,
+                        pts_ns: pts,
+                    }),
+                };
+                return Ok(Some(frame));
             }
 
             // Feed SPS/PPS exactly once, before any slices.
             if !self.params_fed {
                 self.params_fed = true;
-                if !self.stream.params.is_empty() {
+                if !self.info.params.is_empty() {
+                    let params = self.info.params.clone();
                     let out = self
-                        .decoder
-                        .decode(EncodedInputChunk { data: &self.stream.params, pts: None })
+                        .decode_chunk(EncodedInputChunk { data: &params, pts: None })
                         .map_err(|e| anyhow!("feed SPS/PPS: {e}"))?;
-                    for of in out {
-                        self.pending.push_back(of.data);
+                    for item in out {
+                        self.pending.push_back(item);
                     }
                 }
                 continue;
             }
 
-            if self.pkt >= self.stream.packets.len() {
-                if self.loop_video && !self.stream.packets.is_empty() {
-                    // Seamless loop: restart at packet 0 (which carries SPS/PPS +
-                    // an IDR that resets the decoder's references).
-                    self.pkt = 0;
-                    self.starved += 1;
-                    if self.starved > 2 {
-                        bail!("decoder produced no frames after two full passes");
-                    }
-                } else {
-                    // True EOF: drain the reorder buffer.
-                    let flushed = self.decoder.flush().map_err(|e| anyhow!("flush: {e}"))?;
-                    for of in flushed {
-                        self.pending.push_back(of.data);
-                    }
-                    if self.pending.is_empty() {
-                        return Ok(None);
-                    }
-                    continue;
-                }
+            if self.flushed {
+                return Ok(None);
             }
 
-            let i = self.pkt;
-            self.pkt = i + 1;
-            let chunk = EncodedInputChunk {
-                data: &self.stream.packets[i].data,
-                pts: Some(self.stream.packets[i].pts_ns),
-            };
-            let out = self
-                .decoder
-                .decode(chunk)
-                .map_err(|e| anyhow!("decode H.264 access unit {i}: {e}"))?;
-            for of in out {
-                self.pending.push_back(of.data);
+            match self.demuxer.next_packet()? {
+                Some(pkt) => {
+                    let chunk = EncodedInputChunk {
+                        data: &pkt.data,
+                        pts: Some(pkt.pts_ns),
+                    };
+                    let out = self
+                        .decode_chunk(chunk)
+                        .map_err(|e| anyhow!("decode H.264 access unit @{}ns: {e}", pkt.pts_ns))?;
+                    for item in out {
+                        self.pending.push_back(item);
+                    }
+                }
+                None => {
+                    if self.loop_video {
+                        // Seamless loop: restart at sample 0 (which starts with an
+                        // IDR); SPS/PPS stay fed, so no session rebuild.
+                        self.demuxer.rewind()?;
+                        self.starved += 1;
+                        if self.starved > 4 {
+                            bail!("decoder produced no frames after repeated passes");
+                        }
+                    } else {
+                        // True EOF: drain the reorder buffer.
+                        let flushed = self
+                            .flush_decoder()
+                            .map_err(|e| anyhow!("flush: {e}"))?;
+                        for item in flushed {
+                            self.pending.push_back(item);
+                        }
+                        self.flushed = true;
+                        if self.pending.is_empty() {
+                            return Ok(None);
+                        }
+                    }
+                }
             }
         }
     }

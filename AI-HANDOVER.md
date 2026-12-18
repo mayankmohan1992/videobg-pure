@@ -1,3 +1,7 @@
+> **Historical engineering handover notes (2026-12-18 spike).** For current
+> install/usage/credits see [README.md](README.md) and [CREDITS.md](CREDITS.md);
+> for the final audit and live integration state see [AUDIT.md](AUDIT.md).
+
 # AI handover — videobg-pure spike
 
 Read `SPEC.md` first. This file records exact facts/tests/commands from the
@@ -90,3 +94,43 @@ worked (solid dma-buf). Log line shows `compositor render device ... (226,129)`,
 4. Only then add `streamRenderer` config to plugin and test full flows
    (enable/disable, switch, auto-advance, pause/mute, QML picker screenshot).
 5. Keep mpvpaper path as default/fallback until all of 1–3 pass.
+
+
+---
+
+## 2026-12-18 continuation — pure-Rust rewrite implemented
+
+See `AUDIT.md` for the full audit, fixes, measurements, and test evidence.
+Implemented in this repo: HTTP Range streaming + prefetch (`src/net.rs`),
+lazy MP4/MKV demux (`src/decode/demux.rs`), pure-Rust Vulkan allocator
+removing vk-mem (`vendor/gpu-video/src/wrappers/mem.rs`), Symphonia AAC/ALSA
+audio (`src/audio.rs`), mpv-compatible IPC + shared clock
+(`src/control.rs`, `src/ipc.rs`), pause/hot-loadfile player loop
+(`src/player.rs`), Wayland buffer/object leak fixes (`src/wayland/mod.rs`),
+CLI additions (`--input-ipc-server`, `--mute`, `--pause`, `--probe`,
+`--user-agent`, `--header`, URL input).
+
+Measured on this machine (720p60, `--gpu amd`, `-o HDMI-A-1`):
+local RSS 94.9 MB / PSS 26.7 MB / ~0.8% of one core / 2.2 ms avg decode+export;
+HTTP Range streaming RSS 102.6 MB / PSS 34.3 MB / ~1.0% / 60 fps.
+Audio thread (silent AAC test) works unmuted/pause/resume/loop, zero resources
+while muted. Plugin (`~/.config/omarchy/plugins/mayank.videobg`) was NOT
+modified; SPEC §6 wiring is still pending.
+
+## Live plugin deployment (later same day)
+
+- Plugin `~/.config/omarchy/plugins/mayank.videobg`: helper source
+  `helper/src/stream.rs` now spawns bundled `bin/nvpaper` (with `--gpu amd`,
+  IPC socket, CLI headers), reuses `loadfile`/`audio-add` over IPC, and
+  recognizes nvpaper/mpvpaper in `is_our_process`. Helper binary copied to
+  `bin/{stream,videobg,youtube}`; nvpaper copied to `bin/nvpaper`.
+  `config.json` has `"streamRenderer":"nvpaper"` and `"rendererGpu":"amd"`.
+  Overlay.qml unchanged (top bar toggle/picker/middle-click pause unchanged);
+  local videos still use OWE (local file is AV1/Opus).
+- nvpaper now parses fragmented MP4 (moov+sidx+moof/mdat) lazily, fixing
+  YouTube googlevideo streams; fixed ALSA writei frame indexing + wall-clock
+  pacing; embedded local AAC auto-attach in VideoSource/player.
+- Live verified: top-bar toggle off/on, hot switch video, pause/resume,
+  mute/unmute (sink-input 1→0→1), audio AAC opened 44.1k stereo. Live stream
+  measured RSS ~113 MB / PSS ~42 MB / ~1.2% of one core;
+- If top bar needs re-testing: `omarchy-shell videobg status|toggle|pause|resume`.

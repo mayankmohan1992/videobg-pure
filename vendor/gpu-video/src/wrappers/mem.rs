@@ -1,7 +1,17 @@
+//! Pure-Rust Vulkan memory management (replaces the C++ vk-mem dependency).
+//!
+//! Every buffer/image/video-session allocation gets its own dedicated
+//! `vk::DeviceMemory` block bound at offset 0. The decoder allocates a small,
+//! fixed set of objects (DPB images, input buffers, session memory), so a
+//! sub-allocator would add complexity without a measurable win; dedicated
+//! allocations also satisfy Mesa's 0-alignment requirement for video session
+//! memory.
+
+use std::ffi::c_void;
 use std::sync::{Arc, Mutex, Weak};
 
-use ash::vk::{self, Handle};
-use vk_mem::Alloc;
+use ash::vk;
+use ash::vk::Handle;
 
 use crate::{
     VulkanCommonError, VulkanDecoderError, VulkanInitError,
@@ -12,10 +22,44 @@ use crate::{
 
 use super::{Device, Instance};
 
+/// What a dedicated allocation is used for; drives memory-type selection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MemoryUsage {
+    /// Host-visible memory the CPU writes and the GPU reads (upload buffers).
+    HostUpload,
+    /// Host-visible memory the GPU writes and the CPU reads (readback buffers).
+    HostDownload,
+    /// GPU-local memory, with any-memory fallback (images, session memory).
+    DeviceLocal,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AllocationInfo {
+    pub(crate) device_memory: vk::DeviceMemory,
+    pub(crate) offset: u64,
+    pub(crate) size: u64,
+}
+
+pub(crate) struct Allocation {
+    pub(crate) memory: vk::DeviceMemory,
+    pub(crate) offset: u64,
+    pub(crate) size: u64,
+}
+
+impl Allocation {
+    fn info(&self) -> AllocationInfo {
+        AllocationInfo {
+            device_memory: self.memory,
+            offset: self.offset,
+            size: self.size,
+        }
+    }
+}
+
 pub(crate) struct Allocator {
-    allocator: vk_mem::Allocator,
     _instance: Arc<Instance>,
-    pub(crate) device: Arc<Device>,
+    device: Arc<Device>,
+    mem_props: vk::PhysicalDeviceMemoryProperties,
 }
 
 impl Allocator {
@@ -24,30 +68,225 @@ impl Allocator {
         physical_device: vk::PhysicalDevice,
         device: Arc<Device>,
     ) -> Result<Self, VulkanInitError> {
-        let mut allocator_create_info =
-            vk_mem::AllocatorCreateInfo::new(&instance, &device, physical_device);
-        allocator_create_info.vulkan_api_version = vk::API_VERSION_1_3;
-
-        let allocator = unsafe { vk_mem::Allocator::new(allocator_create_info)? };
-
+        let mem_props = unsafe {
+            instance
+                .instance
+                .get_physical_device_memory_properties(physical_device)
+        };
         Ok(Self {
-            allocator,
             device,
             _instance: instance,
+            mem_props,
         })
     }
-}
 
-impl std::ops::Deref for Allocator {
-    type Target = vk_mem::Allocator;
+    fn pick_memory_type(
+        &self,
+        type_bits: u32,
+        required: vk::MemoryPropertyFlags,
+        prefer: vk::MemoryPropertyFlags,
+    ) -> Option<u32> {
+        let mut best: Option<(u32, u32)> = None;
+        for i in 0..self.mem_props.memory_type_count {
+            if (type_bits & (1 << i)) == 0 {
+                continue;
+            }
+            let flags = self.mem_props.memory_types[i as usize].property_flags;
+            if !flags.contains(required) {
+                continue;
+            }
+            // Prefer the memory type matching the most preference flags.
+            let score = (flags & prefer).as_raw().count_ones();
+            if best.map(|(_, s)| score > s).unwrap_or(true) {
+                best = Some((i, score));
+            }
+        }
+        best.map(|(i, _)| i)
+    }
 
-    fn deref(&self) -> &Self::Target {
-        &self.allocator
+    fn allocate_inner(
+        &self,
+        requirements: &vk::MemoryRequirements,
+        usage: MemoryUsage,
+        dedicated_buffer: Option<vk::Buffer>,
+        dedicated_image: Option<vk::Image>,
+    ) -> Result<Allocation, vk::Result> {
+        let (required, prefer) = match usage {
+            MemoryUsage::HostUpload | MemoryUsage::HostDownload => (
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+                // Prefer CPU-cached host memory. Scoring DEVICE_LOCAL here
+                // picked VRAM/BAR memory on a dGPU, so every readback memcpy
+                // went over uncached BAR at ~5 ms/frame instead of ~0.2 ms.
+                vk::MemoryPropertyFlags::HOST_CACHED,
+            ),
+            MemoryUsage::DeviceLocal => (
+                vk::MemoryPropertyFlags::empty(),
+                vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            ),
+        };
+
+        let mut memory_type_index = self
+            .pick_memory_type(requirements.memory_type_bits, required, prefer)
+            .or_else(|| {
+                // Fall back to any memory type the allocation allows.
+                self.pick_memory_type(
+                    requirements.memory_type_bits,
+                    vk::MemoryPropertyFlags::empty(),
+                    required | prefer,
+                )
+            })
+            .ok_or(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)?;
+
+        // Host-visible allocations must actually be mappable.
+        if matches!(usage, MemoryUsage::HostUpload | MemoryUsage::HostDownload) {
+            let flags = self.mem_props.memory_types[memory_type_index as usize].property_flags;
+            if !flags.contains(vk::MemoryPropertyFlags::HOST_VISIBLE) {
+                memory_type_index = self
+                    .pick_memory_type(
+                        requirements.memory_type_bits,
+                        vk::MemoryPropertyFlags::HOST_VISIBLE,
+                        vk::MemoryPropertyFlags::HOST_COHERENT,
+                    )
+                    .unwrap_or(memory_type_index);
+            }
+        }
+
+        let mut dedicated = vk::MemoryDedicatedAllocateInfo::default();
+        if let Some(buffer) = dedicated_buffer {
+            dedicated = dedicated.buffer(buffer);
+        }
+        if let Some(image) = dedicated_image {
+            dedicated = dedicated.image(image);
+        }
+
+        let alloc_info = vk::MemoryAllocateInfo::default()
+            .allocation_size(requirements.size)
+            .memory_type_index(memory_type_index)
+            .push_next(&mut dedicated);
+
+        let memory = unsafe { self.device.allocate_memory(&alloc_info, None)? };
+        Ok(Allocation {
+            memory,
+            offset: 0,
+            size: requirements.size,
+        })
+    }
+
+    pub(crate) fn allocate_memory(
+        &self,
+        requirements: &vk::MemoryRequirements,
+        usage: MemoryUsage,
+    ) -> Result<Allocation, vk::Result> {
+        self.allocate_inner(requirements, usage, None, None)
+    }
+
+    pub(crate) fn create_buffer(
+        &self,
+        create_info: &vk::BufferCreateInfo,
+        usage: MemoryUsage,
+    ) -> Result<(vk::Buffer, Allocation), vk::Result> {
+        let buffer = unsafe { self.device.create_buffer(create_info, None)? };
+        let requirements = unsafe { self.device.get_buffer_memory_requirements(buffer) };
+        let allocation = match self.allocate_inner(&requirements, usage, Some(buffer), None) {
+            Ok(a) => a,
+            Err(e) => {
+                unsafe { self.device.destroy_buffer(buffer, None) };
+                return Err(e);
+            }
+        };
+        if let Err(e) = unsafe {
+            self.device
+                .bind_buffer_memory(buffer, allocation.memory, allocation.offset)
+        } {
+            unsafe {
+                self.device.destroy_buffer(buffer, None);
+                self.device.free_memory(allocation.memory, None);
+            }
+            return Err(e);
+        }
+        Ok((buffer, allocation))
+    }
+
+    pub(crate) fn create_image(
+        &self,
+        create_info: &vk::ImageCreateInfo,
+        usage: MemoryUsage,
+    ) -> Result<(vk::Image, Allocation), vk::Result> {
+        let image = unsafe { self.device.create_image(create_info, None)? };
+        let requirements = unsafe { self.device.get_image_memory_requirements(image) };
+        let allocation = match self.allocate_inner(&requirements, usage, None, Some(image)) {
+            Ok(a) => a,
+            Err(e) => {
+                unsafe { self.device.destroy_image(image, None) };
+                return Err(e);
+            }
+        };
+        if let Err(e) = unsafe {
+            self.device
+                .bind_image_memory(image, allocation.memory, allocation.offset)
+        } {
+            unsafe {
+                self.device.destroy_image(image, None);
+                self.device.free_memory(allocation.memory, None);
+            }
+            return Err(e);
+        }
+        Ok((image, allocation))
+    }
+
+    pub(crate) fn map_memory(&self, allocation: &Allocation) -> Result<*mut c_void, vk::Result> {
+        if allocation.memory == vk::DeviceMemory::null() {
+            return Err(vk::Result::ERROR_UNKNOWN);
+        }
+        let ptr = unsafe {
+            self.device.map_memory(
+                allocation.memory,
+                allocation.offset,
+                allocation.size,
+                vk::MemoryMapFlags::empty(),
+            )?
+        };
+        Ok(ptr)
+    }
+
+    pub(crate) fn unmap_memory(&self, allocation: &Allocation) {
+        if allocation.memory != vk::DeviceMemory::null() {
+            unsafe { self.device.unmap_memory(allocation.memory) };
+        }
+    }
+
+    pub(crate) fn destroy_buffer(&self, buffer: vk::Buffer, allocation: &mut Allocation) {
+        unsafe {
+            if allocation.memory != vk::DeviceMemory::null() {
+                self.device.destroy_buffer(buffer, None);
+                self.device.free_memory(allocation.memory, None);
+                allocation.memory = vk::DeviceMemory::null();
+            }
+        }
+    }
+
+    pub(crate) fn destroy_image(&self, image: vk::Image, allocation: &mut Allocation) {
+        unsafe {
+            if allocation.memory != vk::DeviceMemory::null() {
+                self.device.destroy_image(image, None);
+                self.device.free_memory(allocation.memory, None);
+                allocation.memory = vk::DeviceMemory::null();
+            }
+        }
+    }
+
+    pub(crate) fn free_memory(&self, allocation: &mut Allocation) {
+        unsafe {
+            if allocation.memory != vk::DeviceMemory::null() {
+                self.device.free_memory(allocation.memory, None);
+                allocation.memory = vk::DeviceMemory::null();
+            }
+        }
     }
 }
 
 pub(crate) struct MemoryAllocation {
-    pub(crate) allocation: vk_mem::Allocation,
+    pub(crate) allocation: Allocation,
     allocator: Arc<Allocator>,
 }
 
@@ -55,32 +294,23 @@ impl MemoryAllocation {
     pub(crate) fn new(
         allocator: Arc<Allocator>,
         memory_requirements: &vk::MemoryRequirements,
-        alloc_info: &vk_mem::AllocationCreateInfo,
+        usage: MemoryUsage,
     ) -> Result<Self, VulkanCommonError> {
-        let allocation = unsafe { allocator.allocate_memory(memory_requirements, alloc_info)? };
-
+        let allocation = allocator.allocate_memory(memory_requirements, usage)?;
         Ok(Self {
             allocation,
             allocator,
         })
     }
 
-    pub(crate) fn allocation_info(&self) -> vk_mem::AllocationInfo {
-        self.allocator.get_allocation_info(&self.allocation)
-    }
-}
-
-impl std::ops::Deref for MemoryAllocation {
-    type Target = vk_mem::Allocation;
-
-    fn deref(&self) -> &Self::Target {
-        &self.allocation
+    pub(crate) fn allocation_info(&self) -> AllocationInfo {
+        self.allocation.info()
     }
 }
 
 impl Drop for MemoryAllocation {
     fn drop(&mut self) {
-        unsafe { self.allocator.free_memory(&mut self.allocation) };
+        self.allocator.free_memory(&mut self.allocation);
     }
 }
 
@@ -152,10 +382,10 @@ impl DecodeInputBuffer {
         }
 
         unsafe {
-            let mem = self.allocator.map_memory(&mut self.buffer.allocation)?;
-            let slice = std::slice::from_raw_parts_mut(mem.cast(), data.len());
+            let mem = self.allocator.map_memory(&self.buffer.allocation)?;
+            let slice = std::slice::from_raw_parts_mut(mem.cast::<u8>(), data.len());
             slice.copy_from_slice(data);
-            self.allocator.unmap_memory(&mut self.buffer.allocation);
+            self.allocator.unmap_memory(&self.buffer.allocation);
         }
 
         Ok(())
@@ -170,7 +400,7 @@ impl DecodeInputBuffer {
 
 pub(crate) struct Buffer {
     pub(crate) buffer: vk::Buffer,
-    pub(crate) allocation: vk_mem::Allocation,
+    pub(crate) allocation: Allocation,
     allocator: Arc<Allocator>,
     transfer_direction: TransferDirection,
 }
@@ -250,22 +480,12 @@ impl Buffer {
         create_info: vk::BufferCreateInfo,
         transfer_direction: TransferDirection,
     ) -> Result<Self, VulkanCommonError> {
-        let allocation_flags = match transfer_direction {
-            TransferDirection::GpuToMem => vk_mem::AllocationCreateFlags::HOST_ACCESS_RANDOM,
-            TransferDirection::MemToGpu => {
-                vk_mem::AllocationCreateFlags::HOST_ACCESS_SEQUENTIAL_WRITE
-            }
+        let usage = match transfer_direction {
+            TransferDirection::GpuToMem => MemoryUsage::HostDownload,
+            TransferDirection::MemToGpu => MemoryUsage::HostUpload,
         };
 
-        let allocation_create_info = vk_mem::AllocationCreateInfo {
-            usage: vk_mem::MemoryUsage::Auto,
-            required_flags: vk::MemoryPropertyFlags::HOST_COHERENT,
-            flags: allocation_flags,
-            ..Default::default()
-        };
-
-        let (buffer, allocation) =
-            unsafe { allocator.create_buffer(&create_info, &allocation_create_info)? };
+        let (buffer, allocation) = allocator.create_buffer(&create_info, usage)?;
 
         Ok(Self {
             buffer,
@@ -294,10 +514,10 @@ impl Buffer {
     ) -> Result<Vec<u8>, VulkanCommonError> {
         let output;
         unsafe {
-            let memory = self.allocator.map_memory(&mut self.allocation)?;
-            let memory_slice = std::slice::from_raw_parts_mut(memory.add(offset), size);
+            let memory = self.allocator.map_memory(&self.allocation)?;
+            let memory_slice = std::slice::from_raw_parts(memory.cast::<u8>().add(offset), size);
             output = memory_slice.to_vec();
-            self.allocator.unmap_memory(&mut self.allocation);
+            self.allocator.unmap_memory(&self.allocation);
         }
 
         Ok(output)
@@ -309,10 +529,10 @@ impl Buffer {
         }
 
         unsafe {
-            let mem = self.allocator.map_memory(&mut self.allocation)?;
-            let slice = std::slice::from_raw_parts_mut(mem.cast(), data.len());
+            let mem = self.allocator.map_memory(&self.allocation)?;
+            let slice = std::slice::from_raw_parts_mut(mem.cast::<u8>(), data.len());
             slice.copy_from_slice(data);
-            self.allocator.unmap_memory(&mut self.allocation);
+            self.allocator.unmap_memory(&self.allocation);
         }
 
         Ok(())
@@ -321,10 +541,8 @@ impl Buffer {
 
 impl Drop for Buffer {
     fn drop(&mut self) {
-        unsafe {
-            self.allocator
-                .destroy_buffer(self.buffer, &mut self.allocation)
-        }
+        self.allocator
+            .destroy_buffer(self.buffer, &mut self.allocation);
     }
 }
 
@@ -338,7 +556,7 @@ impl std::ops::Deref for Buffer {
 
 pub(crate) struct Image {
     pub(crate) image: vk::Image,
-    allocation: vk_mem::Allocation,
+    allocation: Allocation,
     allocator: Arc<Allocator>,
     tracker: Arc<Mutex<ImageLayoutTracker>>,
     pub(crate) device: Arc<Device>,
@@ -355,13 +573,9 @@ impl Image {
         tracker: Arc<Mutex<ImageLayoutTracker>>,
     ) -> Result<Self, VulkanCommonError> {
         let extent = image_create_info.extent;
-        let alloc_info = vk_mem::AllocationCreateInfo {
-            usage: vk_mem::MemoryUsage::Auto,
-            ..Default::default()
-        };
 
         let (image, allocation) =
-            unsafe { allocator.create_image(image_create_info, &alloc_info)? };
+            allocator.create_image(image_create_info, MemoryUsage::DeviceLocal)?;
 
         tracker.lock().unwrap().register_image(
             ImageKey(image.as_raw()),
@@ -605,14 +819,11 @@ impl std::ops::Deref for Image {
 
 impl Drop for Image {
     fn drop(&mut self) {
-        unsafe {
-            if let Err(e) = self.tracker.lock().unwrap().unregister_image(self.key()) {
-                tracing::error!("Error while freeing image: {e}")
-            }
-
-            self.allocator
-                .destroy_image(self.image, &mut self.allocation)
-        };
+        if let Err(e) = self.tracker.lock().unwrap().unregister_image(self.key()) {
+            tracing::error!("Error while freeing image: {e}")
+        }
+        self.allocator
+            .destroy_image(self.image, &mut self.allocation);
     }
 }
 

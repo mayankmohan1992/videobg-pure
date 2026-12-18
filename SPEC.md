@@ -1,8 +1,15 @@
+> **Historical planning document (2026-12-18 spike).** For the current
+> implementation, usage, resource measurements and credits see [README.md](README.md)
+> and [AUDIT.md](AUDIT.md). Some early "not yet wired" notes below are superseded.
+
 # videobg-pure — pure-Rust renderer for the Omarchy video-background plugin
 
-Status: **spike proven on this machine** (2026-12-18). Not yet wired into
-`~/.config/omarchy/plugins/mayank.videobg`; the working plugin uses the bundled
-`bin/mpvpaper` (libmpv) and remains untouched.
+Status: **implemented and wired into the live plugin** (2026-12-18 later).
+The playback stack (HTTP Range streaming, lazy/fragmented MP4/MKV demux,
+Vulkan-Video H.264, AAC audio, mpv IPC, pause/loop) is pure Rust and the
+`mayank.videobg` helper now spawns the bundled `bin/nvpaper`; the old
+`bin/mpvpaper` remains as a config-selectable fallback. Local AV1 files still
+use Omarchy's OWE engine. See `AUDIT.md`.
 
 ## 1. Why
 

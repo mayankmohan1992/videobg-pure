@@ -6,16 +6,21 @@
 //! reference layer-shell client recovered from the waywallen git history.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ffi::c_void;
+use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::FileExt;
 
 use anyhow::{bail, Context, Result};
 use wayland_client::backend::ObjectId;
 use wayland_client::globals::{registry_queue_init, GlobalListContents};
+use wayland_client::delegate_noop;
 use wayland_client::protocol::{
     wl_buffer::{self, WlBuffer},
     wl_compositor::WlCompositor,
     wl_output::{self, WlOutput},
     wl_registry::WlRegistry,
+    wl_shm::{self, WlShm},
+    wl_shm_pool::WlShmPool,
     wl_surface::WlSurface,
 };
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
@@ -68,9 +73,46 @@ struct Current {
     src_h: u32,
 }
 
+/// What a presented buffer is backed by. DMA-BUF frames keep a GPU image alive;
+/// SHM frames keep a reusable shared-memory slot alive.
+enum Backing {
+    Dmabuf(Box<dyn DmabufImage>),
+    Shm(usize),
+}
+
+/// A presented frame's backing image. The compositor may send `wl_buffer.release`
+/// before or after we replace the current frame; `released` lets either ordering
+/// drop the backing and destroy the buffer exactly once.
+struct Inflight {
+    backing: Backing,
+    released: bool,
+    generation: u64,
+}
+
+/// A reusable wl_shm buffer memory slot (memfd + mmap + wl_shm_pool).
+struct ShmSlot {
+    width: u32,
+    height: u32,
+    stride: u32,
+    size: usize,
+    ptr: *mut u8,
+    pool: WlShmPool,
+    _fd: OwnedFd,
+    in_use: bool,
+}
+
+impl Drop for ShmSlot {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = rustix::mm::munmap(self.ptr as *mut c_void, self.size);
+        }
+    }
+}
+
 pub struct App {
     qh: QueueHandle<App>,
     compositor: Option<WlCompositor>,
+    shm: Option<WlShm>,
     layer_shell: Option<ZwlrLayerShellV1>,
     dmabuf: Option<ZwpLinuxDmabufV1>,
     viewporter: Option<WpViewporter>,
@@ -88,8 +130,9 @@ pub struct App {
     /// If non-empty, only paint outputs whose connector name is in this list.
     output_filter: Vec<String>,
     /// Backing images kept alive until the compositor releases their `wl_buffer`.
-    inflight: HashMap<ObjectId, Box<dyn DmabufImage>>,
+    inflight: HashMap<ObjectId, Inflight>,
     current: Option<Current>,
+    shm_slots: Vec<ShmSlot>,
 }
 
 impl App {
@@ -97,6 +140,7 @@ impl App {
         Self {
             qh,
             compositor: None,
+            shm: None,
             layer_shell: None,
             dmabuf: None,
             viewporter: None,
@@ -110,6 +154,7 @@ impl App {
             output_filter,
             inflight: HashMap::new(),
             current: None,
+            shm_slots: Vec::new(),
         }
     }
 
@@ -197,17 +242,152 @@ impl App {
     fn remove_output(&mut self, name: u32) {
         if let Some(entry) = self.outputs.remove(&name) {
             log::info!("output {name} ({}): removed", entry.label());
-            if let Some(ls) = entry.layer_surface {
-                ls.destroy();
-            }
             if let Some(vp) = entry.viewport {
                 vp.destroy();
             }
             if let Some(fs) = entry.fractional_scale {
                 fs.destroy();
             }
+            if let Some(ls) = entry.layer_surface {
+                ls.destroy();
+            }
             if let Some(s) = entry.surface {
                 s.destroy();
+            }
+            if entry.wl_output.version() >= 3 {
+                entry.wl_output.release();
+            }
+        }
+    }
+
+    fn free_backing(&mut self, backing: Backing) {
+        match backing {
+            Backing::Dmabuf(image) => drop(image),
+            Backing::Shm(slot) => {
+                if let Some(s) = self.shm_slots.get_mut(slot) {
+                    s.in_use = false;
+                }
+            }
+        }
+    }
+
+    fn acquire_shm_slot(&mut self, width: u32, height: u32) -> Option<usize> {
+        for (i, slot) in self.shm_slots.iter_mut().enumerate() {
+            if !slot.in_use && slot.width == width && slot.height == height {
+                slot.in_use = true;
+                return Some(i);
+            }
+        }
+        let shm = self.shm.as_ref()?.clone();
+        let stride = width.checked_mul(4)?;
+        let size = (stride as usize).checked_mul(height as usize)?;
+        let fd = rustix::fs::memfd_create(c"nvpaper-shm", rustix::fs::MemfdFlags::CLOEXEC).ok()?;
+        rustix::fs::ftruncate(&fd, size as u64).ok()?;
+        let ptr = unsafe {
+            rustix::mm::mmap(
+                std::ptr::null_mut(),
+                size,
+                rustix::mm::ProtFlags::READ | rustix::mm::ProtFlags::WRITE,
+                rustix::mm::MapFlags::SHARED,
+                &fd,
+                0,
+            )
+            .ok()?
+        } as *mut u8;
+        let pool = shm.create_pool(fd.as_fd(), size as i32, &self.qh, ());
+        let idx = self.shm_slots.len();
+        self.shm_slots.push(ShmSlot {
+            width,
+            height,
+            stride,
+            size,
+            ptr,
+            pool,
+            _fd: fd,
+            in_use: true,
+        });
+        Some(idx)
+    }
+
+    /// Present a decoded NV12 frame through a wl_shm ARGB8888 buffer. Used when
+    /// the compositor does not advertise a usable NV12 DMA-BUF format/modifier
+    /// (e.g. Hyprland on NVIDIA only accepts RGB formats with vendor modifiers).
+    pub fn present_nv12(&mut self, width: u32, height: u32, nv12: &[u8], generation: u64) {
+        const MAX_INFLIGHT: usize = 8;
+        if self.inflight.len() >= MAX_INFLIGHT {
+            return;
+        }
+        let Some(slot_idx) = self.acquire_shm_slot(width, height) else {
+            log::warn!("wl_shm: no slot available / allocation failed");
+            return;
+        };
+        {
+            let slot = &mut self.shm_slots[slot_idx];
+            let dst = unsafe { std::slice::from_raw_parts_mut(slot.ptr, slot.size) };
+            crate::frame::nv12_to_bgra(nv12, width as usize, height as usize, dst);
+        }
+        self.present_shm_slot(slot_idx, width, height, generation);
+    }
+
+    /// Present a solid colour via wl_shm (used by `--test`).
+    pub fn present_solid(&mut self, width: u32, height: u32, bgra: [u8; 4], generation: u64) {
+        let Some(slot_idx) = self.acquire_shm_slot(width, height) else {
+            return;
+        };
+        {
+            let slot = &mut self.shm_slots[slot_idx];
+            let dst = unsafe { std::slice::from_raw_parts_mut(slot.ptr, slot.size) };
+            for px in dst.chunks_exact_mut(4) {
+                px.copy_from_slice(&bgra);
+            }
+        }
+        self.present_shm_slot(slot_idx, width, height, generation);
+    }
+
+    fn present_shm_slot(&mut self, slot_idx: usize, width: u32, height: u32, generation: u64) {
+        let qh = self.qh.clone();
+        let buffer = {
+            let slot = &self.shm_slots[slot_idx];
+            slot.pool.create_buffer(
+                0,
+                width as i32,
+                height as i32,
+                slot.stride as i32,
+                wl_shm::Format::Argb8888,
+                &qh,
+                (),
+            )
+        };
+        let names: Vec<u32> = self.outputs.keys().copied().collect();
+        for name in names {
+            self.attach_to_output(name, &buffer, width, height);
+        }
+        let new_id = buffer.id();
+        self.inflight.insert(
+            new_id.clone(),
+            Inflight {
+                backing: Backing::Shm(slot_idx),
+                released: false,
+                generation,
+            },
+        );
+        self.swap_current(buffer, new_id, width, height);
+    }
+
+    fn swap_current(&mut self, buffer: WlBuffer, new_id: ObjectId, src_w: u32, src_h: u32) {
+        if let Some(old) = self.current.replace(Current { buffer, src_w, src_h }) {
+            let old_id = old.buffer.id();
+            if old_id != new_id
+                && self
+                    .inflight
+                    .get(&old_id)
+                    .map(|e| e.released)
+                    .unwrap_or(false)
+            {
+                if let Some(entry) = self.inflight.remove(&old_id) {
+                    self.free_backing(entry.backing);
+                    old.buffer.destroy();
+                }
             }
         }
     }
@@ -223,6 +403,7 @@ impl App {
             log::trace!("skipping frame: {} buffers still in flight", self.inflight.len());
             return;
         }
+        let generation = image.generation();
         let Some(buffer) = self.import_dmabuf(image.as_ref()) else {
             return;
         };
@@ -235,8 +416,22 @@ impl App {
         }
 
         // Retain the backing memory until the compositor releases this buffer.
-        self.inflight.insert(buffer.id(), image);
-        self.current = Some(Current { buffer, src_w, src_h });
+        let new_id = buffer.id();
+        self.inflight.insert(
+            new_id.clone(),
+            Inflight {
+                backing: Backing::Dmabuf(image),
+                released: false,
+                generation,
+            },
+        );
+        self.swap_current(buffer, new_id, src_w, src_h);
+    }
+
+    /// True while any buffer produced by source `generation` is still held by
+    /// the compositor (or on screen). Used to retire old decoders safely.
+    pub fn has_inflight_generation(&self, generation: u64) -> bool {
+        self.inflight.values().any(|f| f.generation == generation)
     }
 
     fn import_dmabuf(&self, image: &dyn DmabufImage) -> Option<WlBuffer> {
@@ -257,6 +452,9 @@ impl App {
             &self.qh,
             (),
         );
+        // `create_immed` is not a destructor request; the params object must
+        // still be destroyed or every imported frame leaks a server object.
+        params.destroy();
         Some(buffer)
     }
 
@@ -332,6 +530,14 @@ pub fn connect(fit: Fit, output_filter: Vec<String>) -> Result<Wayland> {
 
     for g in globals.contents().clone_list() {
         match g.interface.as_str() {
+            "wl_shm" => {
+                app.shm = Some(globals.registry().bind::<WlShm, _, _>(
+                    g.name,
+                    g.version.min(2),
+                    &qh,
+                    (),
+                ));
+            }
             "wl_compositor" => {
                 app.compositor = Some(globals.registry().bind::<WlCompositor, _, _>(
                     g.name,
@@ -413,6 +619,12 @@ pub fn connect(fit: Fit, output_filter: Vec<String>) -> Result<Wayland> {
         app.main_device,
         app.caps_summary(),
     );
+    log::debug!(
+        "modifiers AR24={:x?} XRGB={:x?} NV12={:x?}",
+        app.modifiers_for(0x34325241),
+        app.modifiers_for(0x34325258),
+        app.modifiers_for(0x3231564e),
+    );
 
     if !app.output_filter.is_empty() {
         let painted: Vec<String> = app
@@ -474,6 +686,9 @@ impl Dispatch<WlCompositor, ()> for App {
     }
 }
 
+delegate_noop!(App: ignore WlShm);
+delegate_noop!(App: ignore WlShmPool);
+
 impl Dispatch<WlSurface, u32> for App {
     fn event(
         _: &mut Self,
@@ -496,16 +711,21 @@ impl Dispatch<WlBuffer, ()> for App {
         _: &QueueHandle<Self>,
     ) {
         if let wl_buffer::Event::Release = event {
-            // The compositor is done sampling this buffer: drop its backing
-            // (frees the GPU image + closes the dma-buf fd) and destroy it,
-            // unless it's still the on-screen frame.
+            // The compositor is done sampling this buffer. Record the release so
+            // a still-current buffer is cleaned up when replaced, or drop it
+            // right away when it is no longer the on-screen frame.
+            let id = buffer.id();
             let is_current = state
                 .current
                 .as_ref()
-                .map(|c| c.buffer.id() == buffer.id())
+                .map(|c| c.buffer.id() == id)
                 .unwrap_or(false);
-            if !is_current {
-                state.inflight.remove(&buffer.id());
+            if is_current {
+                if let Some(entry) = state.inflight.get_mut(&id) {
+                    entry.released = true;
+                }
+            } else if let Some(entry) = state.inflight.remove(&id) {
+                state.free_backing(entry.backing);
                 buffer.destroy();
             }
         }
@@ -580,11 +800,20 @@ impl Dispatch<ZwlrLayerSurfaceV1, u32> for App {
             zwlr_layer_surface_v1::Event::Closed => {
                 log::warn!("output {reg_name}: layer surface closed by compositor");
                 if let Some(entry) = state.outputs.get_mut(&reg_name) {
-                    entry.surface = None;
-                    entry.layer_surface = None;
-                    entry.viewport = None;
-                    entry.fractional_scale = None;
                     entry.configured = false;
+                    entry.logical_size = None;
+                    if let Some(vp) = entry.viewport.take() {
+                        vp.destroy();
+                    }
+                    if let Some(fs) = entry.fractional_scale.take() {
+                        fs.destroy();
+                    }
+                    if let Some(ls) = entry.layer_surface.take() {
+                        ls.destroy();
+                    }
+                    if let Some(s) = entry.surface.take() {
+                        s.destroy();
+                    }
                 }
             }
             _ => {}
